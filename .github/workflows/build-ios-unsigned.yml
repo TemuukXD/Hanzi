@@ -1,0 +1,104 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios-unsigned:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps
+          else
+            npm install --legacy-peer-deps
+          fi
+
+      - name: Ensure assets/hanzi.db exists
+        run: |
+          if [ ! -f assets/hanzi.db ]; then
+            echo "assets/hanzi.db missing — building dataset..."
+            node scripts/build-hanzi-db.mjs
+          else
+            ls -lh assets/hanzi.db
+          fi
+
+      - name: Expo prebuild (iOS clean)
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Install CocoaPods dependencies
+        working-directory: ios
+        run: pod install
+
+      - name: Build unsigned Release .app
+        run: |
+          WORKSPACE=$(find ios -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          if [ -z "$WORKSPACE" ]; then
+            echo "::error::No .xcworkspace found in ios/"
+            exit 1
+          fi
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Sanity check compiled .app bundle
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app found in build/Build/Products/Release-iphoneos/"
+            exit 1
+          fi
+          echo "Inspecting $APP_PATH"
+
+          if [ ! -f "$APP_PATH/main.jsbundle" ]; then
+            echo "::error::Missing main.jsbundle in $APP_PATH"
+            ls -la "$APP_PATH"
+            exit 1
+          fi
+          echo "OK: Found main.jsbundle ($(du -h "$APP_PATH/main.jsbundle" | cut -f1))"
+
+          DB_FILE=$(find "$APP_PATH" -type f \( -name "hanzi.db" -o -name "*.db" \) | head -n 1)
+          if [ -z "$DB_FILE" ]; then
+            echo "::error::Missing bundled hanzi.db asset in $APP_PATH"
+            find "$APP_PATH" -maxdepth 3 -type f
+            exit 1
+          fi
+          echo "OK: Found bundled database asset at $DB_FILE ($(du -h "$DB_FILE" | cut -f1))"
+
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Package .app into app-unsigned.ipa
+        run: |
+          rm -rf Payload app-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r -y app-unsigned.ipa Payload
+          ls -lh app-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: app-unsigned.ipa
+          retention-days: 14
